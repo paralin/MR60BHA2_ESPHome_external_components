@@ -34,6 +34,9 @@ class MR60BHA2Component : public Component, public uart::UARTDevice {
   void set_frames(text_sensor::TextSensor *sensor) { this->frames_sensor_ = sensor; }
   void set_health(text_sensor::TextSensor *sensor) { this->health_sensor_ = sensor; }
   void acknowledge_frames(const std::string &boot, int sequence);
+  void send_radar_frame(uint16_t type, const uint8_t *payload = nullptr, uint16_t length = 0);
+  void query_version() { this->send_radar_frame(0xFFFF); }
+  void set_raw_iq_mode(bool enable) { this->send_radar_frame(enable ? 0x0A14 : 0x0A15); }
 
  protected:
   struct Measurement {
@@ -51,12 +54,17 @@ class MR60BHA2Component : public Component, public uart::UARTDevice {
   bool process_frame_(const RadarFrame &frame, uint32_t now);
   void publish_(size_t channel, float value, uint32_t now);
   void invalidate_();
+  std::string build_batch_(size_t &count);
   void publish_frames_();
+  void publish_usb_frames_();
+  void poll_usb_commands_(uint32_t now);
+  void handle_usb_command_(const std::string &cmd, uint32_t now);
+  void write_usb_line_(const std::string &line);
   void publish_health_(uint32_t now);
 
   FrameParser parser_;
   std::array<Measurement, 11> measurements_{};
-  std::array<Sample, 128> samples_{};
+  std::array<Sample, 64> samples_{};
   size_t read_at_{0};
   size_t queued_{0};
   size_t queue_high_water_{0};
@@ -68,10 +76,14 @@ class MR60BHA2Component : public Component, public uart::UARTDevice {
   uint32_t last_frame_at_{0};
   uint32_t last_presence_at_{0};
   uint32_t last_publish_at_{0};
+  uint32_t last_usb_publish_at_{0};
   uint32_t last_health_at_{0};
   uint32_t max_loop_us_{0};
   uint32_t wifi_reconnects_{0};
   bool wifi_connected_{false};
+  bool usb_stream_{false};
+  bool drop_debug_{false};
+  std::string usb_cmd_buf_;
   std::array<float, 32> phase_deltas_{};
   size_t phase_count_{0};
   size_t phase_at_{0};

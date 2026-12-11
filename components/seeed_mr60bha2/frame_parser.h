@@ -9,7 +9,7 @@ namespace esphome::seeed_mr60bha2 {
 
 // TinyFrame headers use big endian integers; the radar payload uses little endian.
 struct RadarFrame {
-  static constexpr size_t MAX_PAYLOAD = 512;
+  static constexpr size_t MAX_PAYLOAD = 1100;
   uint16_t id{0};
   uint16_t type{0};
   uint16_t length{0};
@@ -61,6 +61,23 @@ class FrameParser {
   }
 
   const RadarFrame &frame() const { return this->frame_; }
+
+  // Encode one TinyFrame packet into out (needs length + (length ? 9 : 8) bytes). Returns encoded length or 0.
+  static size_t build_frame(uint16_t id, uint16_t type, const uint8_t *payload, uint16_t length, uint8_t *out) {
+    if (length > RadarFrame::MAX_PAYLOAD) return 0;
+    out[0] = 1;
+    out[1] = uint8_t(id >> 8);
+    out[2] = uint8_t(id & 0xff);
+    out[3] = uint8_t(length >> 8);
+    out[4] = uint8_t(length & 0xff);
+    out[5] = uint8_t(type >> 8);
+    out[6] = uint8_t(type & 0xff);
+    out[7] = checksum(out, 7);
+    if (length == 0) return 8;
+    std::memcpy(out + 8, payload, length);
+    out[8 + length] = checksum(out + 8, length);
+    return size_t(length) + 9;
+  }
 
  private:
   static uint8_t checksum(const uint8_t *data, size_t length) {

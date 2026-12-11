@@ -5,6 +5,8 @@
 #include "esp_system.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "driver/usb_serial_jtag.h"
+#include "freertos/FreeRTOS.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,7 +36,7 @@ void MR60BHA2Component::setup() {
     this->num_targets_sensor_, this->total_phase_sensor_, this->breath_phase_sensor_, this->heart_phase_sensor_,
     this->target_x_sensor_, this->target_y_sensor_, this->target_doppler_sensor_, this->motion_energy_sensor_};
   for (size_t i = 0; i < this->measurements_.size(); i++) this->measurements_[i].sensor = sensors[i];
-  ESP_LOGI(TAG, "Acquisition schema=2 firmware=2.3.0 boot=%s reset=%d", boot, int(esp_reset_reason()));
+  ESP_LOGI(TAG, "Acquisition schema=2 firmware=2.4.0 boot=%s reset=%d", boot, int(esp_reset_reason()));
 }
 
 void MR60BHA2Component::dump_config() {
@@ -46,16 +48,19 @@ void MR60BHA2Component::dump_config() {
 void MR60BHA2Component::loop() {
   const uint64_t started = esp_timer_get_time();
   const uint32_t now = millis();
+  this->poll_usb_commands_(now);
   this->parser_.expire(now);
   uint8_t byte;
   // Cap both bytes and elapsed work so a busy UART cannot monopolize the main loop.
-  for (size_t consumed = 0; consumed < 256 && esp_timer_get_time() - started < 2000; consumed++) {
+  // Allow up to 1152 bytes per pass so a 1033-byte raw range-Doppler frame completes promptly.
+  for (size_t consumed = 0; consumed < 1152 && esp_timer_get_time() - started < 3000; consumed++) {
     if (!this->available() || !this->read_byte(&byte)) break;
     this->uart_bytes_++;
     if (!this->parser_.push(byte, now)) continue;
     this->last_frame_at_ = now;
     const auto &frame = this->parser_.frame();
     const uint64_t acquired_us = esp_timer_get_time();
+    if (this->drop_debug_ && frame.type == 0x0100) continue;
     const bool valid = this->process_frame_(frame, now);
     if (!valid) this->invalid_payloads_++;
     this->sequence_++;
@@ -69,9 +74,14 @@ void MR60BHA2Component::loop() {
     this->queued_++;
     this->queue_high_water_ = std::max(this->queue_high_water_, this->queued_);
   }
+  if (this->usb_stream_ && this->queued_ > 0 &&
+      (uint32_t(now - this->last_usb_publish_at_) >= 20 || this->queued_ >= 4)) {
+    this->last_usb_publish_at_ = now;
+    this->publish_usb_frames_();
+  }
   if (uint32_t(now - this->last_publish_at_) >= 100) {
     this->last_publish_at_ = now;
-    this->publish_frames_();
+    if (!this->usb_stream_ || api::global_api_server->is_connected()) this->publish_frames_();
     for (auto &measurement : this->measurements_) {
       if (measurement.valid && uint32_t(now - measurement.updated_at) > 5000) {
         measurement.valid = false;
@@ -185,19 +195,36 @@ bool MR60BHA2Component::process_frame_(const RadarFrame &frame, uint32_t now) {
       this->publish_(9, float(doppler), now);
       return std::isfinite(x) && std::isfinite(y);
     }
+    case 0x0A17:
+      return length == 8 && std::isfinite(decode_float_le(data)) && std::isfinite(decode_float_le(data + 4));
+    case 0x0A29:
+      return length == 2;
+    case 0x0A32:
+    case 0x0A34:
+      return length == 1024;
+    case 0xFFFF:
+      return length >= 4;
     default:
       return false;
   }
 }
 
-void MR60BHA2Component::publish_frames_() {
-  if (this->queued_ == 0) return;
+void MR60BHA2Component::send_radar_frame(uint16_t type, const uint8_t *payload, uint16_t length) {
+  std::array<uint8_t, RadarFrame::MAX_PAYLOAD + 9> wire{};
+  const size_t n = FrameParser::build_frame(0, type, payload, length, wire.data());
+  if (n == 0) return;
+  this->write_array(wire.data(), n);
+  this->flush();
+  ESP_LOGI(TAG, "Sent radar UART command type=0x%04X len=%u", unsigned(type), unsigned(length));
+}
+
+std::string MR60BHA2Component::build_batch_(size_t &count) {
   std::string batch = "{\"v\":2,\"boot\":\"" + this->boot_id_ + "\",\"dropped\":" + std::to_string(this->dropped_) +
     ",\"sent_us\":" + std::to_string(esp_timer_get_time()) + ",\"frames\":[";
-  size_t count = 0;
+  count = 0;
   while (count < this->queued_ && count < 64) {
     const auto &sample = this->samples_[(this->read_at_ + count) % this->samples_.size()];
-    if (batch.size() + size_t(sample.frame.length) * 2 + 100 > 4096) break;
+    if (count > 0 && batch.size() + size_t(sample.frame.length) * 2 + 100 > 4096) break;
     char fields[100];
     std::snprintf(fields, sizeof(fields), "%s[%u,%llu,%u,%u,%s,\"", count == 0 ? "" : ",",
       unsigned(sample.sequence), static_cast<unsigned long long>(sample.device_us), unsigned(sample.frame.type),
@@ -214,7 +241,92 @@ void MR60BHA2Component::publish_frames_() {
     count++;
   }
   batch += "]}";
-  if (this->frames_sensor_) this->frames_sensor_->publish_state(batch);
+  return batch;
+}
+
+void MR60BHA2Component::publish_frames_() {
+  if (this->queued_ == 0) return;
+  size_t count = 0;
+  std::string batch = this->build_batch_(count);
+  if (count > 0 && this->frames_sensor_) this->frames_sensor_->publish_state(batch);
+}
+
+void MR60BHA2Component::write_usb_line_(const std::string &line) {
+  if (!usb_serial_jtag_is_connected()) return;
+  size_t off = 0;
+  while (off < line.size()) {
+    const size_t chunk = std::min<size_t>(256, line.size() - off);
+    const int written = usb_serial_jtag_write_bytes(line.data() + off, chunk, pdMS_TO_TICKS(5));
+    if (written <= 0) break;
+    off += size_t(written);
+  }
+}
+
+void MR60BHA2Component::publish_usb_frames_() {
+  if (!usb_serial_jtag_is_connected()) {
+    this->usb_stream_ = false;
+    return;
+  }
+  const bool wifi_client = api::global_api_server->is_connected();
+  // Drain at most 2 batches per loop pass to keep loop latency bounded.
+  for (int iter = 0; iter < 2 && this->queued_ > 0; iter++) {
+    size_t count = 0;
+    std::string batch = this->build_batch_(count);
+    if (count == 0) break;
+    this->write_usb_line_("@RF " + batch + "\n");
+    if (!wifi_client) {
+      this->read_at_ = (this->read_at_ + count) % this->samples_.size();
+      this->queued_ -= count;
+    } else {
+      break;
+    }
+  }
+}
+
+void MR60BHA2Component::poll_usb_commands_(uint32_t now) {
+  if (!usb_serial_jtag_is_connected()) return;
+  uint8_t buf[64];
+  const int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), 0);
+  if (n <= 0) return;
+  for (int i = 0; i < n; i++) {
+    const char c = char(buf[i]);
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (!this->usb_cmd_buf_.empty()) {
+        this->handle_usb_command_(this->usb_cmd_buf_, now);
+        this->usb_cmd_buf_.clear();
+      }
+    } else if (this->usb_cmd_buf_.size() < 96) {
+      this->usb_cmd_buf_.push_back(c);
+    }
+  }
+}
+
+void MR60BHA2Component::handle_usb_command_(const std::string &cmd, uint32_t now) {
+  if (cmd == "@CMD STREAM_ON") {
+    this->usb_stream_ = true;
+    this->write_usb_line_("@ACK STREAM_ON\n");
+  } else if (cmd == "@CMD STREAM_OFF") {
+    this->usb_stream_ = false;
+    this->write_usb_line_("@ACK STREAM_OFF\n");
+  } else if (cmd == "@CMD VERSION") {
+    this->query_version();
+    this->write_usb_line_("@ACK VERSION\n");
+  } else if (cmd == "@CMD IQ_ON") {
+    this->set_raw_iq_mode(true);
+    this->write_usb_line_("@ACK IQ_ON\n");
+  } else if (cmd == "@CMD IQ_OFF") {
+    this->set_raw_iq_mode(false);
+    this->write_usb_line_("@ACK IQ_OFF\n");
+  } else if (cmd == "@CMD DROP_DEBUG_ON") {
+    this->drop_debug_ = true;
+    this->write_usb_line_("@ACK DROP_DEBUG_ON\n");
+  } else if (cmd == "@CMD DROP_DEBUG_OFF") {
+    this->drop_debug_ = false;
+    this->write_usb_line_("@ACK DROP_DEBUG_OFF\n");
+  } else if (cmd == "@CMD HEALTH") {
+    this->publish_health_(now);
+  }
 }
 
 void MR60BHA2Component::acknowledge_frames(const std::string &boot, int sequence) {
@@ -239,7 +351,11 @@ void MR60BHA2Component::publish_health_(uint32_t now) {
     unsigned(this->max_loop_us_), unsigned(esp_get_minimum_free_heap_size()), unsigned(this->wifi_reconnects_),
     this->wifi_connected_ ? "true" : "false", api::global_api_server->is_connected() ? "true" : "false");
   if (this->health_sensor_) this->health_sensor_->publish_state(health);
-  ESP_LOGI(TAG, "%s", health);
+  if (this->usb_stream_) {
+    this->write_usb_line_(std::string("@RH ") + health + "\n");
+  } else {
+    ESP_LOGI(TAG, "%s", health);
+  }
 }
 
 }  // namespace esphome::seeed_mr60bha2

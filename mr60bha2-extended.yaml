@@ -14,7 +14,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: "hemiv.mr60bha2_extended"
-    version: "2.3.0"
+    version: "2.4.0"
   platformio_options:
     board_upload.maximum_size: 4194304
   min_version: "2026.8.0"
@@ -48,6 +48,14 @@ api:
         sequence: int
       then:
         - lambda: id(my_radar).acknowledge_frames(boot, sequence);
+    - action: radar_version
+      then:
+        - lambda: id(my_radar).query_version();
+    - action: radar_iq_mode
+      variables:
+        enable: bool
+      then:
+        - lambda: id(my_radar).set_raw_iq_mode(enable);
 
 ota:
   - platform: esphome
@@ -81,7 +89,7 @@ uart:
   tx_pin: 16
   parity: NONE
   stop_bits: 1
-  rx_buffer_size: 2048
+  rx_buffer_size: 4096
 
 seeed_mr60bha2:
   id: my_radar

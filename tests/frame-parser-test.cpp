@@ -34,7 +34,7 @@ int main() {
   corrupt[7] ^= 1;
   for (auto byte : corrupt) assert(!parser.push(byte, 100));
   assert(parser.errors == 2);
-  auto oversized = frame(0x0A04, std::vector<uint8_t>(513, 0));
+  auto oversized = frame(0x0A04, std::vector<uint8_t>(1101, 0));
   for (auto byte : oversized) assert(!parser.push(byte, 100));
   assert(parser.errors == 3);
   for (size_t i = 0; i < 10; i++) assert(!parser.push(valid[i], 200));
@@ -43,10 +43,23 @@ int main() {
   received = 0;
   for (auto byte : valid) received += parser.push(byte, 452);
   assert(received == 1);
-  const auto maximum = frame(0x0A04, std::vector<uint8_t>(512, 0x34));
+  const auto iq_tile = frame(0x0A32, std::vector<uint8_t>(1024, 0x5A));
+  received = 0;
+  for (auto byte : iq_tile) received += parser.push(byte, 452);
+  assert(received == 1 && parser.frame().type == 0x0A32 && parser.frame().length == 1024);
+  const auto maximum = frame(0x0A04, std::vector<uint8_t>(1100, 0x34));
   received = 0;
   for (auto byte : maximum) received += parser.push(byte, 453);
-  assert(received == 1 && parser.frame().length == 512);
+  assert(received == 1 && parser.frame().length == 1100);
+  // Verify TX encoder matches stock MR60BHA2 dormant IQ collection command bytes: 01 00 00 00 00 0A 14 E0
+  uint8_t cmd[16]{};
+  assert(FrameParser::build_frame(0, 0x0A14, nullptr, 0, cmd) == 8);
+  assert(cmd[0] == 0x01 && cmd[5] == 0x0A && cmd[6] == 0x14 && cmd[7] == 0xE0);
+  assert(FrameParser::build_frame(0, 0x0A15, nullptr, 0, cmd) == 8);
+  assert(cmd[7] == 0xE1);
+  received = 0;
+  for (size_t i = 0; i < 8; i++) received += parser.push(cmd[i], 454);
+  assert(received == 1 && parser.frame().type == 0x0A15 && parser.frame().length == 0);
   parser.push(1, 0xfffffffe);
   parser.expire(300);
   assert(parser.timeouts == 2);
