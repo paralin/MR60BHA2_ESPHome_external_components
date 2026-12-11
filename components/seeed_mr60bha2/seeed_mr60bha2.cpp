@@ -36,7 +36,7 @@ void MR60BHA2Component::setup() {
     this->num_targets_sensor_, this->total_phase_sensor_, this->breath_phase_sensor_, this->heart_phase_sensor_,
     this->target_x_sensor_, this->target_y_sensor_, this->target_doppler_sensor_, this->motion_energy_sensor_};
   for (size_t i = 0; i < this->measurements_.size(); i++) this->measurements_[i].sensor = sensors[i];
-  ESP_LOGI(TAG, "Acquisition schema=2 firmware=2.4.0 boot=%s reset=%d", boot, int(esp_reset_reason()));
+  ESP_LOGI(TAG, "Acquisition schema=2 firmware=2.4.1 boot=%s reset=%d", boot, int(esp_reset_reason()));
 }
 
 void MR60BHA2Component::dump_config() {
@@ -79,7 +79,7 @@ void MR60BHA2Component::loop() {
     this->last_usb_publish_at_ = now;
     this->publish_usb_frames_();
   }
-  if (uint32_t(now - this->last_publish_at_) >= 100) {
+  if (uint32_t(now - this->last_publish_at_) >= 50) {
     this->last_publish_at_ = now;
     if (!this->usb_stream_ || api::global_api_server->is_connected()) this->publish_frames_();
     for (auto &measurement : this->measurements_) {
@@ -224,7 +224,7 @@ std::string MR60BHA2Component::build_batch_(size_t &count) {
   count = 0;
   while (count < this->queued_ && count < 64) {
     const auto &sample = this->samples_[(this->read_at_ + count) % this->samples_.size()];
-    if (count > 0 && batch.size() + size_t(sample.frame.length) * 2 + 100 > 4096) break;
+    if (count > 0 && batch.size() + size_t(sample.frame.length) * 2 + 100 > 5120) break;
     char fields[100];
     std::snprintf(fields, sizeof(fields), "%s[%u,%llu,%u,%u,%s,\"", count == 0 ? "" : ",",
       unsigned(sample.sequence), static_cast<unsigned long long>(sample.device_us), unsigned(sample.frame.type),

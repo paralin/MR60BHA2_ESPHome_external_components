@@ -14,7 +14,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: "hemiv.mr60bha2_extended"
-    version: "2.4.0"
+    version: "2.4.1"
   platformio_options:
     board_upload.maximum_size: 4194304
   min_version: "2026.8.0"
@@ -38,7 +38,7 @@ logger:
   level: INFO
 
 api:
-  batch_delay: 100ms
+  batch_delay: 50ms
   max_connections: 1
   reboot_timeout: 0s
   actions:
@@ -53,9 +53,9 @@ api:
         - lambda: id(my_radar).query_version();
     - action: radar_iq_mode
       variables:
-        enable: bool
+        enable: int
       then:
-        - lambda: id(my_radar).set_raw_iq_mode(enable);
+        - lambda: id(my_radar).set_raw_iq_mode(enable != 0);
 
 ota:
   - platform: esphome
